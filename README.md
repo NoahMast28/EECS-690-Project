@@ -117,7 +117,7 @@ Set the three environment variables and start the bridge:
 ```bash
 cd EECS-690-Project
 export PROXY_URL="https://nao-proxy.onrender.com"
-export PROXY_TOKEN="PROXY_TOKEN"
+export PROXY_TOKEN="eQCq7LszQVwEbJgBJV3AEbncZZ-kq-CWjsfoK3fsm-k"
 export NAO_IP="10.117.35.236"
 python3 bridge/nao_bridge.py
 ```
