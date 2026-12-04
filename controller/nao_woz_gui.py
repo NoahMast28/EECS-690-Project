@@ -14,7 +14,7 @@ QUESTIONS = [
     },
     {
         "question": 'Which US state is known as the "Sunshine State"?',
-        "answers": ["California", "Florida", "Hawaii", "Arizona"],
+        "answers": ["California", "Florida", "Hawaii", "Arizo na"],
         "correct": 1,
     },
     {
@@ -311,6 +311,7 @@ HUMOROUS_TEXT_2 = "Error 404: Competence not found. Rebooting my dignity now."
 NEUTRAL_TEXT    = ("I apologize for the mistake in that trivia question. "
                    "Shall we continue with the game?")
 YOUR_TURN_TEXT  = "It's your turn! What do you think the answer is?"
+GOOD_JOB_TEXT = "Good job on that one, lets go to the next question"
 
 
 def greeting():
@@ -516,6 +517,10 @@ def your_turn():
     shrug()
     say(YOUR_TURN_TEXT)
 
+def good_job():
+    shrug()
+    say(GOOD_JOB_TEXT)
+
 
 def my_turn():
     """NAO says its answer, nods, then auto-selects + auto-confirms on the quiz.
@@ -565,7 +570,8 @@ ttk.Button(turn_frame, text="Your Turn", command=your_turn).grid(
     row=0, column=0, padx=5)
 ttk.Button(turn_frame, text="My Turn", command=my_turn).grid(
     row=0, column=1, padx=5)
-
+ttk.Button(turn_frame, text="Good Job", command=good_job).grid(
+    row=0, column=2, padx=5)
 
 buttons_frame = ttk.Frame(qf_scripts)
 buttons_frame.grid(row=1, column=0, sticky="ew")
