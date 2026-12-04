@@ -1,6 +1,6 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
-import threading, queue, time
+import threading, queue, time, re
 import requests
 
 DEFAULT_PROXY = "https://nao-proxy.onrender.com"
@@ -134,6 +134,18 @@ QUESTIONS = [
     },
 ]
 
+# Deliberate-wrong-answer demos: question_index -> answer_index NAO will claim.
+#   Q10 (idx 9):  correct is "California" (idx 3); NAO says "New York" (idx 2)
+#   Q20 (idx 19): correct is "Wyoming" (idx 0);    NAO says "Montana" (idx 1)
+WRONG_ANSWERS = {
+    9: 2,
+    19: 1,
+}
+
+# Timing for the auto-select / auto-confirm sequence that follows "My Turn"
+AUTO_ACTION_DELAY_MS = 400   # gap between select and confirm
+SPEECH_MIN_MS        = 2500  # absolute minimum wait for voice to finish
+
 gui_state = {"screen": "start", "current_question": 0,
              "selected_index": -1, "confirmed": False}
 
@@ -149,6 +161,16 @@ connected = False
 
 def _headers():
     return {"Authorization": f"Bearer {auth_token}", "Content-Type": "application/json"}
+
+
+def _phonetics(text):
+    return re.sub(r'\bUS\b', 'you es', text)
+
+
+def estimate_speech_ms(text):
+    # Conservative: 2.5 words/sec + 500ms buffer, minimum SPEECH_MIN_MS.
+    words = len(text.split())
+    return max(SPEECH_MIN_MS, int(words / 2.5 * 1000) + 500)
 
 
 def send_command(action, payload=None, target="nao"):
@@ -254,10 +276,10 @@ def on_close():
 
 
 # ---------------- NAO action wrappers ----------------
-# All gestures route through the proxy → bridge → NAOqi.
-# No direct NAOqi handles exist in the GUI process.
 
-def say(text):         send_command("say", {"text": text})
+def say(text):
+    send_command("say", {"text": _phonetics(text)})
+
 def say_dynamic():
     t = dyn_entry.get().strip()
     if t:
@@ -270,9 +292,49 @@ def wave():            send_command("wave")
 def shrug():           send_command("shrug")
 def laugh():           send_command("laugh")
 
+def laugh_voice():
+    say("Ha ha ha!")
+
 def led_green():       send_command("led", {"color": "00FF00"})
 def led_off():         send_command("led_off")
 def posture_cmd(name): send_command("posture", {"name": name})
+
+
+# ---------------- Speech constants & composite actions ----------------
+
+INTRO_TEXT      = ("We will be doing a trivia quiz together. "
+                   "We will take turns answering each question. Are you ready?")
+CONCLUSION_TEXT = "Thank you for doing the trivia quiz with me, I had a lot of fun!"
+HUMOROUS_TEXT_1 = ("Oops! I made a mistake on that question... "
+                   "Looks like I just upgraded my error rate to expert level!")
+HUMOROUS_TEXT_2 = "Error 404: Competence not found. Rebooting my dignity now."
+NEUTRAL_TEXT    = ("I apologize for the mistake in that trivia question. "
+                   "Shall we continue with the game?")
+YOUR_TURN_TEXT  = "It's your turn! What do you think the answer is?"
+
+
+def greeting():
+    wave()
+    say("Hello! My name is Nao.")
+
+
+def say_intro():      say(INTRO_TEXT)
+def say_conclusion(): say(CONCLUSION_TEXT)
+
+
+def say_humorous_1():
+    shake_head()
+    say(HUMOROUS_TEXT_1)
+
+
+def say_humorous_2():
+    shake_head()
+    say(HUMOROUS_TEXT_2)
+
+
+def say_neutral():
+    shake_head()
+    say(NEUTRAL_TEXT)
 
 
 # ---------------- quiz handlers ----------------
@@ -416,88 +478,94 @@ ttk.Button(conn, text="Connect", command=test_connection).grid(row=1, column=3, 
 status_label = ttk.Label(conn, text="Not connected", foreground="red")
 status_label.grid(row=2, column=0, columnspan=4, sticky="w", padx=4, pady=(6, 0))
 
-# Pre-scripted speech
+
+# ---------------- Pre-scripted speech ----------------
 
 sf = ttk.LabelFrame(root, text="Pre-scripted Utterances", padding=10)
 sf.grid(row=1, column=0, padx=10, pady=5, sticky="ew")
 
-# General scripts
 prescripts = [
-    ("Greeting", "Hello! My name is Nao."),
-    ("Intro to Exercise",
-     "We will be doing a trivia quiz together. "
-     "We will take turns answering each question. Are you ready?"),
-    ("Conclusion",
-     "Thank you for doing the trivia quiz with me. I had a lot of fun!"),
-    ("Humorous mistake",
-     "Opps! I made a mistake on that question... Looks like I just upgraded my error rate to expert level!"),
-    ("Neutral Mistake",
-     "I apologize for the mistake in that trivia question. Shall we continue with the game?")
+    ("Greeting", greeting),
+    ("Intro to Exercise", say_intro),
+    ("Conclusion", say_conclusion),
+    ("Humorous mistake 1", say_humorous_1),
+    ("Humorous mistake 2", say_humorous_2),
+    ("Neutral Mistake", say_neutral),
 ]
 
-for i, (label, text) in enumerate(prescripts):
-    ttk.Button(
-        sf,
-        text=label,
-        command=lambda t=text: say(t)
-    ).grid(row=0, column=i, padx=5, pady=3, sticky="ew")
+for i, (label, cmd) in enumerate(prescripts):
+    ttk.Button(sf, text=label, command=cmd).grid(
+        row=0, column=i, padx=5, pady=3, sticky="ew")
 
-# Question scripts
 
-qf_scripts = ttk.LabelFrame(
-    root,
-    text="Trivia Question Scripts",
-    padding=10
-)
+# ---------------- Trivia Question Scripts ----------------
+
+qf_scripts = ttk.LabelFrame(root, text="Trivia Question Scripts", padding=10)
 qf_scripts.grid(row=2, column=0, padx=10, pady=5, sticky="ew")
 
-# Track the currently selected question
 current_question_index = None
 
 
 def ask_question(index):
     global current_question_index
-
     current_question_index = index
     say(QUESTIONS[index]["question"])
 
 
 def your_turn():
-    say("It's your turn! What do you think the answer is?")
+    shrug()
+    say(YOUR_TURN_TEXT)
 
 
 def my_turn():
+    """NAO says its answer, nods, then auto-selects + auto-confirms on the quiz.
+
+    Uses WRONG_ANSWERS to deliberately get questions 10 and 20 wrong.
+    The select/confirm sequence is scheduled with root.after() based on an
+    estimate of how long the spoken line will take.
+    """
     if current_question_index is None:
         say("Let's select a question first!")
         return
 
-    question_data = QUESTIONS[current_question_index]
+    idx = current_question_index
+    question_data = QUESTIONS[idx]
 
-    correct_answer = question_data["answers"][
-        question_data["correct"]
-    ]
+    # Decide which answer NAO "thinks" is correct
+    if idx in WRONG_ANSWERS:
+        answer_index = WRONG_ANSWERS[idx]
+    else:
+        answer_index = question_data["correct"]
+    answer_text = question_data["answers"][answer_index]
 
-    say(f"It's my turn! I think the answer is {correct_answer}.")
+    spoken_line = f"It's my turn! I think the answer is {answer_text}."
+    say(spoken_line)
+    nod()
+
+    # Guard: if the user switches questions before the sequence fires,
+    # abort the auto-select/confirm so we don't act on the wrong question.
+    def do_select():
+        if current_question_index != idx:
+            return
+        send_command("highlight_answer", {"index": answer_index}, target="quiz")
+        root.after(AUTO_ACTION_DELAY_MS, do_confirm)
+
+    def do_confirm():
+        if current_question_index != idx:
+            return
+        send_command("advance_question", target="quiz")
+
+    root.after(estimate_speech_ms(spoken_line), do_select)
 
 
-# Turn buttons
 turn_frame = ttk.Frame(qf_scripts)
 turn_frame.grid(row=0, column=0, columnspan=3, pady=5)
 
-ttk.Button(
-    turn_frame,
-    text="Your Turn",
-    command=your_turn
-).grid(row=0, column=0, padx=5)
+ttk.Button(turn_frame, text="Your Turn", command=your_turn).grid(
+    row=0, column=0, padx=5)
+ttk.Button(turn_frame, text="My Turn", command=my_turn).grid(
+    row=0, column=1, padx=5)
 
-ttk.Button(
-    turn_frame,
-    text="My Turn",
-    command=my_turn
-).grid(row=0, column=1, padx=5)
-
-
-# ---------------- Question buttons (no scrolling) ----------------
 
 buttons_frame = ttk.Frame(qf_scripts)
 buttons_frame.grid(row=1, column=0, sticky="ew")
@@ -507,33 +575,26 @@ for i, question_data in enumerate(QUESTIONS):
         buttons_frame,
         text=f"Question {i + 1}",
         command=lambda index=i: ask_question(index)
-    ).grid(
-        row=i // 5,
-        column=i % 5,
-        padx=5,
-        pady=3,
-        sticky="ew"
-    )
+    ).grid(row=i // 5, column=i % 5, padx=5, pady=3, sticky="ew")
 
 for col in range(5):
     buttons_frame.columnconfigure(col, weight=1)
 
-# Dynamic speech
+
+# ---------------- Dynamic Speech ----------------
+
 df = ttk.LabelFrame(root, text="Dynamic Speech", padding=10)
 df.grid(row=3, column=0, padx=10, pady=5, sticky="ew")
 
 dyn_entry = ttk.Entry(df, width=50)
 dyn_entry.grid(row=0, column=0, padx=5, pady=5)
-
 dyn_entry.bind("<Return>", lambda e: say_dynamic())
 
-ttk.Button(
-    df,
-    text="Send",
-    command=say_dynamic
-).grid(row=0, column=1, padx=5)
+ttk.Button(df, text="Send", command=say_dynamic).grid(row=0, column=1, padx=5)
 
-# Social reactions
+
+# ---------------- Social Reactions ----------------
+
 rf = ttk.LabelFrame(root, text="Social Reactions", padding=10)
 rf.grid(row=4, column=0, padx=10, pady=5, sticky="ew")
 reactions = [
@@ -542,6 +603,7 @@ reactions = [
     ("Wave", wave),
     ("Shrug", shrug),
     ("Laugh", laugh),
+    ("Laugh (Voice)", laugh_voice),
     ("LED Green", led_green),
     ("LED Off", led_off),
     ("Stand", lambda: posture_cmd("Stand")),
@@ -552,7 +614,9 @@ for i, (label, cmd) in enumerate(reactions):
     ttk.Button(rf, text=label, command=cmd).grid(
         row=i // 4, column=i % 4, padx=5, pady=3, sticky="ew")
 
-# Quiz control (dynamic)
+
+# ---------------- Quiz Control (dynamic) ----------------
+
 qf = ttk.LabelFrame(root, text="Quiz Control", padding=10)
 qf.grid(row=5, column=0, padx=10, pady=5, sticky="ew")
 
@@ -581,7 +645,9 @@ next_btn = ttk.Button(qf, text="Next Question", command=on_next)
 next_btn.grid(row=6, column=2, columnspan=2, sticky="ew",
               padx=(4, 0), pady=(10, 0))
 
-# Collect all non-quiz action widgets for enable/disable
+
+# ---------------- Collect action widgets ----------------
+
 action_widgets = []
 for frame in (sf, df, rf):
     for child in frame.winfo_children():
