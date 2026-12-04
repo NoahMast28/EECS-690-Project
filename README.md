@@ -16,6 +16,7 @@ The cloud proxy at `https://nao-proxy.onrender.com` relays everything between th
 3. Open the quiz on PC 1.
 4. Launch and connect the controller on PC 2.
 5. Start the quiz.
+6. Put NAO into standing mode (so gestures work)
 
 ## Step 1 — Wake the proxy (any machine)
 
@@ -98,7 +99,7 @@ python3 -c "import tkinter; print('tk OK')"
 ```
 
 Then clone the repo and install requirements:
-
+nao_bridge
 ```bash
 git clone https://github.com/NoahMast28/EECS-690-Project.git
 cd EECS-690-Project
@@ -118,5 +119,7 @@ The window opens with all action buttons **disabled**. In the **Proxy Connection
 - **Token:** `PROXY_TOKEN`
 
 Click **Connect**. The status label should turn green. And you should see a start quiz option.
+
+Before starting the quiz ensure the NAO is in the standing position, otherwise the gestures will not work correctly.
 
 ---
