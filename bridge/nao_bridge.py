@@ -8,7 +8,7 @@ Usage:
   export NAO_IP=10.117.35.236
   python3 nao_bridge.py
 """
-import os, json, time, sys
+import os, json, time, sys, threading
 import websocket  # pip install websocket-client
 import qi         # SoftBank's NAOqi Python SDK (already installed for your lab)
 
@@ -21,11 +21,11 @@ tts      = None
 motion   = None
 posture  = None
 leds     = None
-anim     = None
+bhm      = None
 
 
 def connect_nao():
-    global session, tts, motion, posture, leds, anim
+    global session, tts, motion, posture, leds, bhm
     print(f"[bridge] connecting to NAO at {NAO_IP}:9559 ...")
     session = qi.Session()
     session.connect(f"tcp://{NAO_IP}:9559")
@@ -33,23 +33,22 @@ def connect_nao():
     motion  = session.service("ALMotion")
     posture = session.service("ALRobotPosture")
     leds    = session.service("ALLeds")
-    anim    = session.service("ALAnimationPlayer")
+    bhm     = session.service("ALBehaviorManager")
     motion.wakeUp()
     print("[bridge] NAO ready")
 
 
-def run_animation(path: str):
-    """Play a pre-recorded animation by its full path, non-blocking."""
-    anim.run(path, _async=True)
+def run_animation(path):
+    """Play a pre-recorded animation on a background thread (non-blocking)."""
+    threading.Thread(target=bhm.runBehavior, args=(path,), daemon=True).start()
 
 
-def execute(action: str, payload: dict):
+def execute(action, payload):
     try:
         if action == "say":
             tts.say(payload.get("text", ""))
 
         elif action == "nod":
-            # Explicitly programmed head nod (kept as-is)
             motion.angleInterpolation(
                 ["HeadPitch"], [[0.2, -0.2, 0.0]], [[0.5, 1.0, 1.5]], True)
 
