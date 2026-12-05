@@ -14,7 +14,7 @@ QUESTIONS = [
     },
     {
         "question": 'Which US state is known as the "Sunshine State"?',
-        "answers": ["California", "Florida", "Hawaii", "Arizo na"],
+        "answers": ["California", "Florida", "Hawaii", "Arizona"],
         "correct": 1,
     },
     {
@@ -135,16 +135,18 @@ QUESTIONS = [
 ]
 
 # Deliberate-wrong-answer demos: question_index -> answer_index NAO will claim.
-#   Q10 (idx 9):  correct is "California" (idx 3); NAO says "New York" (idx 2)
-#   Q20 (idx 19): correct is "Wyoming" (idx 0);    NAO says "Montana" (idx 1)
 WRONG_ANSWERS = {
-    9: 2,
-    19: 1,
+    9: 2,    # Q10: correct is California; NAO says New York
+    19: 1,   # Q20: correct is Wyoming;    NAO says Montana
 }
 
 # Timing for the auto-select / auto-confirm sequence that follows "My Turn"
-AUTO_ACTION_DELAY_MS = 400   # gap between select and confirm
-SPEECH_MIN_MS        = 2500  # absolute minimum wait for voice to finish
+AUTO_ACTION_DELAY_MS = 400
+SPEECH_MIN_MS        = 2500
+
+# Auto-trigger timing
+AUTO_READ_DELAY_MS   = 500     # delay between quiz change and NAO reading
+AUTO_TURN_BUFFER_MS  = 200     # extra gap after estimated question speech
 
 gui_state = {"screen": "start", "current_question": 0,
              "selected_index": -1, "confirmed": False}
@@ -155,6 +157,12 @@ poller_started = False
 proxy_url = ""
 auth_token = ""
 connected = False
+
+# Auto-trigger state
+auto_mode = None                                   # tk.BooleanVar, set after root
+last_seen = {"screen": None, "question": None}
+pending_after_ids = []                             # auto_sequence timers
+my_turn_after_ids = []                             # my_turn's timers
 
 
 # ---------------- networking ----------------
@@ -168,7 +176,6 @@ def _phonetics(text):
 
 
 def estimate_speech_ms(text):
-    # Conservative: 2.5 words/sec + 500ms buffer, minimum SPEECH_MIN_MS.
     words = len(text.split())
     return max(SPEECH_MIN_MS, int(words / 2.5 * 1000) + 500)
 
@@ -245,7 +252,9 @@ def drain_queue():
                     foreground="green" if (n_quiz and n_bridge) else "orange",
                 )
                 if n_quiz > 0:
-                    render_quiz_from_state(d.get("quiz_state", {}))
+                    qs = d.get("quiz_state", {})
+                    render_quiz_from_state(qs)
+                    detect_and_trigger(qs)
                 else:
                     render_quiz_disconnected()
             else:
@@ -303,7 +312,7 @@ def posture_cmd(name): send_command("posture", {"name": name})
 # ---------------- Speech constants & composite actions ----------------
 
 INTRO_TEXT      = ("We will be doing a trivia quiz together. "
-                   "We will take turns answering each question. Are you ready?")
+                   "We will take turns answering each question. Are you ready? Press the start button when you are ready.")
 CONCLUSION_TEXT = "Thank you for doing the trivia quiz with me, I had a lot of fun!"
 HUMOROUS_TEXT_1 = ("Oops! I made a mistake on that question... "
                    "Looks like I just upgraded my error rate to expert level!")
@@ -456,11 +465,90 @@ def render_quiz_from_state(qs):
         render_quiz_disconnected(f"Unknown screen: {screen}")
 
 
+# ---------------- auto-trigger ----------------
+
+def cancel_all_auto():
+    for aid in pending_after_ids + my_turn_after_ids:
+        try:
+            root.after_cancel(aid)
+        except Exception:
+            pass
+    pending_after_ids.clear()
+    my_turn_after_ids.clear()
+
+
+def _schedule(delay_ms, callback):
+    aid = root.after(delay_ms, callback)
+    pending_after_ids.append(aid)
+    return aid
+
+
+def auto_sequence(q_index):
+    """Read question + run your_turn/my_turn based on 0-based parity."""
+    cancel_all_auto()
+
+    question_text = QUESTIONS[q_index]["question"]
+    speech_ms = estimate_speech_ms(question_text)
+    is_human_question = (q_index % 2 == 0)   # Q1, Q3, Q5 → 0-based even
+
+    def read_question():
+        ask_question(q_index)
+
+    def do_turn():
+        if current_question_index != q_index:
+            return  # operator manually switched questions mid-sequence
+        if is_human_question:
+            your_turn()
+        else:
+            my_turn()
+
+    _schedule(AUTO_READ_DELAY_MS, read_question)
+    _schedule(AUTO_READ_DELAY_MS + speech_ms + AUTO_TURN_BUFFER_MS, do_turn)
+
+
+def detect_and_trigger(qs):
+    """Fire auto_sequence on real quiz state changes only."""
+    if not auto_mode or not auto_mode.get():
+        return
+    if not isinstance(qs, dict) or not qs:
+        return
+
+    screen = qs.get("screen", "start")
+    cq = qs.get("currentQuestion", 0)
+    prev_screen = last_seen["screen"]
+    prev_cq     = last_seen["question"]
+
+    last_seen["screen"] = screen
+    last_seen["question"] = cq
+
+    if prev_screen is None:
+        return  # first poll — no trigger on connect
+    if screen != "quiz":
+        return
+
+    trigger = False
+    if prev_screen != "quiz":
+        trigger = True                       # just entered quiz screen
+    elif prev_cq != cq:
+        trigger = True                       # advanced to new question
+
+    if trigger:
+        auto_sequence(cq)
+
+
 # ---------------- GUI layout ----------------
 
 root = tk.Tk()
 root.title("NAO WoZ Controller (proxy mode)")
 root.protocol("WM_DELETE_WINDOW", on_close)
+
+auto_mode = tk.BooleanVar(value=True)
+
+def on_auto_toggle(*_):
+    if not auto_mode.get():
+        cancel_all_auto()
+
+auto_mode.trace_add("write", on_auto_toggle)
 
 # Proxy connection
 conn = ttk.LabelFrame(root, text="Proxy Connection", padding=10)
@@ -528,12 +616,6 @@ def its_okay():
 
 
 def my_turn():
-    """NAO says its answer, nods, then auto-selects + auto-confirms on the quiz.
-
-    Uses WRONG_ANSWERS to deliberately get questions 10 and 20 wrong.
-    The select/confirm sequence is scheduled with root.after() based on an
-    estimate of how long the spoken line will take.
-    """
     if current_question_index is None:
         say("Let's select a question first!")
         return
@@ -541,7 +623,6 @@ def my_turn():
     idx = current_question_index
     question_data = QUESTIONS[idx]
 
-    # Decide which answer NAO "thinks" is correct
     if idx in WRONG_ANSWERS:
         answer_index = WRONG_ANSWERS[idx]
     else:
@@ -552,20 +633,20 @@ def my_turn():
     say(spoken_line)
     nod()
 
-    # Guard: if the user switches questions before the sequence fires,
-    # abort the auto-select/confirm so we don't act on the wrong question.
     def do_select():
         if current_question_index != idx:
             return
         send_command("highlight_answer", {"index": answer_index}, target="quiz")
-        root.after(AUTO_ACTION_DELAY_MS, do_confirm)
+        aid = root.after(AUTO_ACTION_DELAY_MS, do_confirm)
+        my_turn_after_ids.append(aid)
 
     def do_confirm():
         if current_question_index != idx:
             return
         send_command("advance_question", target="quiz")
 
-    root.after(estimate_speech_ms(spoken_line), do_select)
+    aid = root.after(estimate_speech_ms(spoken_line), do_select)
+    my_turn_after_ids.append(aid)
 
 
 turn_frame = ttk.Frame(qf_scripts)
@@ -579,6 +660,7 @@ ttk.Button(turn_frame, text="Good Job", command=good_job).grid(
     row=0, column=2, padx=5)
 ttk.Button(turn_frame, text="Its Okay", command=its_okay).grid(
     row=0, column=3, padx=5)
+
 
 buttons_frame = ttk.Frame(qf_scripts)
 buttons_frame.grid(row=1, column=0, sticky="ew")
@@ -657,6 +739,10 @@ confirm_btn.grid(row=6, column=0, columnspan=2, sticky="ew",
 next_btn = ttk.Button(qf, text="Next Question", command=on_next)
 next_btn.grid(row=6, column=2, columnspan=2, sticky="ew",
               padx=(4, 0), pady=(10, 0))
+
+ttk.Checkbutton(qf, text="Auto Mode: read question and auto-run Your/My Turn on quiz change",
+                variable=auto_mode).grid(
+    row=7, column=0, columnspan=4, sticky="w", pady=(10, 0))
 
 
 # ---------------- Collect action widgets ----------------
